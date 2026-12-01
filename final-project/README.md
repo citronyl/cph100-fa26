@@ -15,9 +15,8 @@ Runs were done on a Google Cloud Compute Engine VM:
 |---|---|
 | Machine | g2-standard-8 (8 vCPU, 32 GB RAM) |
 | GPU | 1x NVIDIA L4 (23 GB), driver 580.178.04, CUDA 13.0 |
-| Zone | us-west1-c |
 | Provisioning | Standard (not Spot) |
-| Image | Google Deep Learning `pytorch-2-9-cu129-ubuntu-2204-nvidia-580` (Ubuntu 22.04) |
+| Image | Google Deep Learning `pytorch-2-9-cu129-ubuntu-2204-nvidia-580` (Ubuntu 24.04) |
 | PyTorch | 2.9.1+cu129 |
 | Boot disk | 100 GB Hyperdisk Balanced |
 | Data disk | 300 GB SSD persistent disk, mounted at `/mnt/data` (ext4) |
