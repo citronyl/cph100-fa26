@@ -20,6 +20,10 @@ SEED = 0
 
 # windows (seconds from the target onset; the challenge's two published windows)
 WINDOWS = {"pre": (-2.0, 0.0), "challenge": (0.5, 2.5)}
+EXTRA_WINDOWS = {"last1": (-1.0, 0.0)}     # the last second before the target (CNN only; trials are the press-free 'pre' set)
+# sliding windows across the pre period (models.py --slide): fixed in advance, same press-free trials as 'pre'
+SLIDE_S, SLIDE_STEP = 0.5, 0.25
+SLIDE = [(-2.0 + i * SLIDE_STEP, -2.0 + i * SLIDE_STEP + SLIDE_S) for i in range(int(round((2.0 - SLIDE_S) / SLIDE_STEP)) + 1)]
 TARGET_S, FEEDBACK_S = 2.4, 0.4   # the contrast change lasts 2.4 s; the feedback face the next 0.4 s
 
 # EEG segments (windows.py)
@@ -42,3 +46,12 @@ BIG_UV = 1000
 MAX_BAD = None       # discard a run with more than this many bad channels (None: never)
 P2P_MAX = 5000       # mask a channel in a trial if its peak-to-peak (uV) exceeds this
 MIN_GOOD = 64        # discard a trial with fewer unmasked channels than this
+
+# CNN hyperparameters. CNN_TUNE changes one setting at a time from CNN_HP (main.py cnn --tune, last-second window,
+# trained on folds 1 to 4 and scored on fold 0). A setting replaces the base only if it beats it by TUNE_MARGIN
+# in within-child skill, so noise is not picked.
+CNN_HP = dict(lr=2e-3, drop=0.4, wd=1e-2, kernel=25)
+CNN_TUNE = [("base", {}), ("lr 1e-3", dict(lr=1e-3)), ("lr 4e-3", dict(lr=4e-3)),
+            ("dropout 0.2", dict(drop=0.2)), ("dropout 0.6", dict(drop=0.6)),
+            ("weight decay 0.1", dict(wd=0.1)), ("kernel 12", dict(kernel=12)), ("kernel 50", dict(kernel=50))]
+TUNE_MARGIN = 0.005

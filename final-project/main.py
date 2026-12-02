@@ -6,9 +6,11 @@
     python main.py evaluate    score a predictions file (default: baselines); --by age_band|sex|rel; --keep pre and/or eeg
     python main.py models      band-power ridge models: eeg and history+eeg, both windows, both normalizations
     python main.py cnn         EEGNet-style CNNs (eeg and history+eeg, both windows and normalizations), one file per seed
+    python main.py models --slide | --slide-gbm | --miss   sliding windows (ridge, boosting) and the miss label
     python main.py windows     count presses in each window and how many trials a press-free rule drops; --check reads .bdf headers
 """
 import argparse
+import json
 
 from src import baselines, config, data_utils, evaluate, models, windows
 
@@ -41,9 +43,9 @@ def cmd_evaluate(args):
         Q = data_utils.load_preds(n)
         new = [c for c in Q.columns if c not in P.columns]
         P = P.merge(Q[["pid", "run", "trial_n"] + new], on=["pid", "run", "trial_n"], how="inner", validate="one_to_one")
-    R = evaluate.evaluate(P, by=args.by, keep=args.keep)
+    R = evaluate.evaluate(P, by=args.by, keep=args.keep, drop_fold=args.drop_fold, only=args.only)
     evaluate.report(R)
-    evaluate.save(R, "+".join(names), args.by, args.keep)
+    evaluate.save(R, "+".join(names), args.by, args.keep, args.drop_fold)
 
 
 def cmd_windows(args):
@@ -73,6 +75,15 @@ def cmd_models(args):
     if args.gbm:
         data_utils.save_preds("gbm", models.run_gbm(T, S))
         return
+    if args.slide:
+        data_utils.save_preds("slide", models.run_slide(T, S))
+        return
+    if args.slide_gbm:
+        data_utils.save_preds("slidegbm", models.run_slide_gbm(T, S))
+        return
+    if args.miss:
+        data_utils.save_preds("miss", models.run_miss(T, S))
+        return
     if args.side:
         models.side_decoding(T, S)
         return
@@ -90,9 +101,14 @@ def cmd_cnn(args):
     if args.quick:
         models.run_cnn(T, S, seed=args.first_seed, epochs=args.epochs, quick=True)
         return
+    if args.tune:
+        models.tune_cnn(T, S, epochs=args.epochs)
+        return
+    hp = json.loads((config.RESULTS / "cnn_tuned.json").read_text()) if args.tuned else None
     for seed in range(args.first_seed, args.first_seed + args.seeds):
-        P = models.run_cnn(T, S, seed=seed, epochs=args.epochs, windows_=args.windows, norms=args.norms)
-        data_utils.save_preds(f"cnn_s{seed}", P)
+        P = models.run_cnn(T, S, seed=seed, epochs=args.epochs, windows_=args.windows, norms=args.norms,
+                           hp=hp, tuned=args.tuned)
+        data_utils.save_preds(f"{'cnnt' if args.tuned else 'cnn'}_s{seed}", P)
 
 
 def main():
@@ -109,10 +125,15 @@ def main():
                    help="score only trials that pass these rules: pre = press-free pre-target window, "
                         "eeg = usable EEG (needs main.py windows, and --cut for eeg)")
     p.add_argument("--vs", default="history", help="model the vs_hist columns compare against (e.g. hist_pre, the history-only ridge)")
+    p.add_argument("--drop-fold", type=int, help="leave this CV fold out of every model's score (the fold used to tune the CNN)")
+    p.add_argument("--only", nargs="+", help="score only models whose names start with these (the references stay)")
     p.set_defaults(func=cmd_evaluate)
     p = sub.add_parser("models", help="band-power ridge models on the segments (both windows, both normalizations)")
     p.add_argument("--hist-control", action="store_true", help="only add the history-only ridge control (hist_pre, hist_challenge) to preds_ridge")
     p.add_argument("--gbm", action="store_true", help="gradient boosting on the band-power features (OMP_NUM_THREADS=6 leaves CPU for a CNN); writes preds_gbm")
+    p.add_argument("--slide", action="store_true", help="ridge on 0.5 s windows every 0.25 s across the pre period, plus a joint model; writes preds_slide")
+    p.add_argument("--slide-gbm", action="store_true", help="gradient boosting on the non-overlapping sliding windows and their change; writes preds_slidegbm")
+    p.add_argument("--miss", action="store_true", help="the same models with the label 'no response in the window'; writes preds_miss")
     p.add_argument("--side", action="store_true", help="control: decode the target side from the band power (pre window must be at chance, challenge above)")
     p.set_defaults(func=cmd_models)
     p = sub.add_parser("cnn", help="EEGNet-style CNNs on the windows; one predictions file per seed (cnn_s0, ...)")
@@ -120,7 +141,9 @@ def main():
     p.add_argument("--first-seed", type=int, default=0, help="first seed number, so seeds can run in separate processes")
     p.add_argument("--epochs", type=int, default=20)
     p.add_argument("--quick", action="store_true", help="go/no-go: one fit on the challenge window, EEG only, scored on fold 0; saves nothing")
-    p.add_argument("--windows", nargs="+", default=["pre", "challenge"], choices=["pre", "challenge"])
+    p.add_argument("--windows", nargs="+", default=["pre", "challenge"], choices=["pre", "challenge", "last1"])
+    p.add_argument("--tune", action="store_true", help="one-at-a-time hyperparameter search on the last second before the target (fold 0); writes cnn_tuned.json")
+    p.add_argument("--tuned", action="store_true", help="use the settings in cnn_tuned.json; files and models are named cnnt_*")
     p.add_argument("--norms", nargs="+", default=None, choices=["train", "run"])
     p.set_defaults(func=cmd_cnn)
     p = sub.add_parser("windows", help="press counts per window and the trials a press-free rule drops")

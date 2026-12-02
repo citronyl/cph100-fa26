@@ -98,13 +98,19 @@ def keep_subset(P, rules):
     return P
 
 
-def evaluate(P, by=None, n_boot=N_BOOT, min_children=20, keep=None):
+def evaluate(P, by=None, n_boot=N_BOOT, min_children=20, keep=None, drop_fold=None, only=None):
     """Score every model column. Without `by`: CV (out-of-fold), test (held-out release)
     and both pooled. With `by` (age_band, sex or rel): the pooled predictions per subgroup.
     With `keep` (a list of 'pre' and/or 'eeg'): only trials that pass those rules (see windows.py)."""
     P = with_reference(P)
+    if only:                                   # keep the keys, the references and the models whose names start with these
+        P = P[[c for c in P.columns if c in data_utils.PRED_KEYS or c in (REF, BENCH, HIST) or any(c.startswith(o) for o in only)]]
     if keep:
         P = keep_subset(P, keep)
+    if drop_fold is not None:                  # a CV fold used to choose settings is left out of every model's score
+        n0 = len(P)
+        P = P[~((P["split"] == "cv") & (P["fold"] == drop_fold))]
+        print(f"drop-fold {drop_fold}: scoring {len(P)} of {n0} trials")
     models = model_columns(P)
     ok = P[models].notna().all(axis=1)
     print(f"{int((~ok).sum())} trials dropped: some model has no prediction for them")
@@ -143,8 +149,9 @@ def report(R):
           "noise; read it as a between-child benchmark.")
 
 
-def save(R, name, by=None, keep=None):
-    path = config.RESULTS / f"eval_{name}{'_' + by if by else ''}{'_keep-' + '-'.join(keep) if keep else ''}.csv"
+def save(R, name, by=None, keep=None, drop_fold=None):
+    path = config.RESULTS / (f"eval_{name}{'_' + by if by else ''}{'_keep-' + '-'.join(keep) if keep else ''}"
+                             f"{'_nofold' + str(drop_fold) if drop_fold is not None else ''}.csv")
     path.parent.mkdir(parents=True, exist_ok=True)
     R.to_csv(path, index=False)
     print(f"wrote {path}")

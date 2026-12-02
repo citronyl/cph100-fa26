@@ -22,7 +22,7 @@ _G = {}                      # shared with forked workers
 
 
 def _samples(window):
-    lo, hi = config.WINDOWS[window]
+    lo, hi = {**config.WINDOWS, **config.EXTRA_WINDOWS}[window]
     return (int(round((lo - config.SEG_S[0]) * config.SFREQ)), int(round((hi - config.SEG_S[0]) * config.SFREQ)))
 
 
@@ -77,18 +77,19 @@ def _eig(Z, yc):
     return w, V, V.T @ (Z.T @ yc).astype(np.float64)
 
 
-def fit_ridge(X, y, groups):
+def fit_ridge(X, y, groups, alphas=None):
     """Ridge on standardized features; the strength is the grid value with the lowest error under
     leave-one-group-out CV over `groups` (children-disjoint folds). Returns a predict function and the strength."""
-    sse = np.zeros(len(ALPHAS))
+    alphas = ALPHAS if alphas is None else alphas
+    sse = np.zeros(len(alphas))
     for g in np.unique(groups):
         tr, va = groups != g, groups == g
         m, s = _std(X[tr]); Z = (X[tr] - m) / s; ym = y[tr].mean()
         w, V, Vb = _eig(Z, y[tr] - ym)
         Zv = (X[va] - m) / s
-        for i, a in enumerate(ALPHAS):
+        for i, a in enumerate(alphas):
             sse[i] += ((y[va] - (Zv @ (V @ (Vb / (w + a))) + ym)) ** 2).sum()
-    alpha = ALPHAS[int(np.argmin(sse))]
+    alpha = alphas[int(np.argmin(sse))]
     m, s = _std(X); Z = (X - m) / s; ym = y.mean()
     w, V, Vb = _eig(Z, y - ym)
     coef = V @ (Vb / (w + alpha))
@@ -257,6 +258,190 @@ def run_gbm(T, S, norm="run", seed=0, max_iter=300):
     return P.merge(hist, on=keys, how="left", validate="one_to_one")
 
 
+# ------------------------------------------------- sliding windows, joint model, miss label
+# Fixed in advance (config.SLIDE): 0.5 s windows every 0.25 s across the pre period, on the same press-free
+# trials as the 'pre' window, so the matched controls (hist_pre, gbm_hist_pre) apply unchanged. Band power per
+# window is computed in one pass and cached.
+
+def _band_power(seg):
+    n = seg.shape[2]
+    seg = (seg - seg.mean(2, keepdims=True)) * np.hanning(n)
+    P = np.abs(np.fft.rfft(seg, axis=2)) ** 2
+    f = np.fft.rfftfreq(n, 1 / config.SFREQ)
+    out = np.stack([P[:, :, (f >= l) & (f < h)].mean(2) for l, h in BANDS.values()], axis=2)
+    return np.log10(out + 1e-10).reshape(len(seg), -1).astype(np.float32)
+
+
+def _chunk_slide(job):
+    a, b = job
+    g = _G
+    X = np.memmap(g["seg"], dtype=np.float16, mode="r", shape=(g["n"], config.N_CH, config.N_SAMPLES))
+    z = windows.normalize(np.asarray(X[a:b], dtype=np.float32), g["run_ix"][a:b], g["norm"], g["tr"], g["S"],
+                          g["bad"], "mean", g["ptp"][a:b])
+    w = g["wlen"]
+    return a, np.stack([_band_power(z[:, :, s:s + w]) for s in g["starts"]], axis=1)
+
+
+def slide_features(norm, I, V_dev_rows):
+    """(index rows, windows, channels x bands) log band power of every sliding window, cached."""
+    seg_path, _, _ = windows._paths()
+    cache = seg_path.with_name(f"bandpower_slide_{norm}.npy")
+    if cache.exists():
+        return np.load(cache, mmap_mode="r")
+    X, _, S = windows.load_segments()
+    starts = [int(round((lo - config.SEG_S[0]) * config.SFREQ)) for lo, _ in config.SLIDE]
+    _G.update(seg=seg_path, n=len(I), run_ix=I["run_ix"].to_numpy(), norm=norm, S=S, bad=windows.bad_channels(S),
+              ptp=windows.trial_ptp(), starts=starts, wlen=int(round(config.SLIDE_S * config.SFREQ)),
+              tr=windows.train_stats(X, V_dev_rows) if norm == "train" else None)
+    out = np.zeros((len(I), len(starts), config.N_CH * len(BANDS)), np.float32)
+    from concurrent.futures import as_completed
+    with ProcessPoolExecutor(8) as pool:
+        futs = [pool.submit(_chunk_slide, (a, min(a + CHUNK, len(I)))) for a in range(0, len(I), CHUNK)]
+        for f in tqdm(as_completed(futs), total=len(futs), desc=f"sliding band power {norm}"):
+            a, F = f.result()
+            out[a:a + len(F)] = F
+    tmp = cache.with_name(f"bandpower_slide_{norm}_tmp.npy")
+    np.save(tmp, out)
+    tmp.rename(cache)
+    return out
+
+
+def _with_eeg(V):
+    """Add each trial's row in the segment file and the keep_pre / keep_eeg flags."""
+    _, idx_path, _ = windows._paths()
+    I = pd.read_csv(idx_path)
+    keys = ["pid", "run", "trial_n"]
+    V = V.merge(I[keys + ["row"]], on=keys, how="left", validate="one_to_one")
+    V = V.merge(windows.load_flags()[windows.KEYS + ["keep_pre"]], on=windows.KEYS, how="left")
+    V = V.merge(windows.load_eeg_flags()[windows.KEYS + ["keep_eeg"]], on=windows.KEYS, how="left")
+    if V[["row", "keep_pre", "keep_eeg"]].isna().any().any():
+        raise ValueError("some trials have no segment or flags; rerun main.py windows and windows --cut")
+    return V, I
+
+
+def _prep_rt(T, S):
+    V, I = _with_eeg(baselines.trial_table(T, S))
+    dev_rows = V.loc[(V["split"] == "cv") & V["keep_eeg"], "row"].to_numpy()
+    H = baselines._x_history(V, V.loc[V["split"] == "cv", "y"].mean())[:, 1:].astype(np.float32)
+    return V, I, dev_rows, H
+
+
+def _oof(V, use, fn, desc=None):
+    """Out-of-fold predictions like the other models: each CV fold from the other folds, the test release from
+    all CV children. fn(train_mask, test_mask) returns the predictions for the test rows."""
+    folds, split = V["fold"].to_numpy(), V["split"].to_numpy()
+    dev = (split == "cv") & use
+    jobs = [(dev & (folds != k), dev & (folds == k)) for k in sorted(set(folds[split == "cv"]))]
+    jobs.append((dev, (split == "test") & use))
+    pred = np.full(len(V), np.nan)
+    for tr, te in tqdm(jobs, desc=desc):
+        pred[te] = fn(tr, te)
+    return pred
+
+
+def _ridge_oof(V, use, X, y, desc, alphas=None):
+    folds = V["fold"].to_numpy()
+    chosen = []
+
+    def fn(tr, te):
+        f, a = fit_ridge(X[tr], y[tr], folds[tr], alphas)
+        chosen.append(a)
+        return f(X[te])
+    pred = _oof(V, use, fn, desc)
+    grid = ALPHAS if alphas is None else alphas
+    edge = sum(a in (grid[0], grid[-1]) for a in chosen)
+    print(f"{desc}: ridge strengths {[f'{a:.0e}' for a in chosen]}" + (f"  ({edge} at the edge of the grid)" if edge else ""))
+    return pred
+
+
+def _gbm_oof(V, use, X, y, desc, seed=0, max_iter=300):
+    folds = V["fold"].to_numpy()
+
+    def fn(tr, te):
+        vf = sorted(set(folds[tr]))[0]                       # trees are counted on one held-out fold of other children
+        trn, va = np.where(tr & (folds != vf))[0], np.where(tr & (folds == vf))[0]
+        p, n_trees, err = gbm_fit_predict(X, y, trn, va, np.where(te)[0], max_iter, seed)
+        tqdm.write(f"    {n_trees} trees of {max_iter}, validation MSE {err:.4f}")
+        return p
+    return _oof(V, use, fn, desc)
+
+
+def run_slide(T, S, norm="run"):
+    """Ridge on each sliding window, EEG only (eeg_s<i>) and with the history features (histeeg_s<i>), plus one
+    joint model on all windows together (eeg_joint, histeeg_joint) so the change in power over the pre period is
+    visible to the model. Matched control: hist_pre in preds_ridge."""
+    V, I, dev_rows, H = _prep_rt(T, S)
+    y = V["y"].to_numpy(float)
+    use = (V["keep_eeg"] & V["keep_pre"]).to_numpy()
+    F = np.asarray(slide_features(norm, I, dev_rows))[V["row"].to_numpy()]      # trials, windows, features
+    P = V[data_utils.PRED_KEYS].copy()
+    for i, (lo, hi) in enumerate(config.SLIDE):
+        print(f"window s{i}: {lo:+.2f} to {hi:+.2f} s")
+        P[f"eeg_s{i}"] = _ridge_oof(V, use, F[:, i], y, f"eeg_s{i}")
+        P[f"histeeg_s{i}"] = _ridge_oof(V, use, np.hstack([H, F[:, i]]), y, f"histeeg_s{i}")
+    J = F.reshape(len(F), -1)
+    wide = np.logspace(2, 7, 11)                              # many more features, so a stronger penalty is allowed
+    P["eeg_joint"] = _ridge_oof(V, use, J, y, "eeg_joint", wide)
+    P["histeeg_joint"] = _ridge_oof(V, use, np.hstack([H, J]), y, "histeeg_joint", wide)
+    return P
+
+
+def run_slide_gbm(T, S, norm="run", seed=0):
+    """Gradient boosting on the non-overlapping windows s0, s2, s4, s6 (gbm_eeg_s<i>, gbm_histeeg_s<i>) and on
+    those four plus the last-minus-first change in power (gbm_eeg_jointd, gbm_histeeg_jointd). Same settings as
+    gbm_hist_pre, the matched control in preds_gbm."""
+    V, I, dev_rows, H = _prep_rt(T, S)
+    y = V["y"].to_numpy(float)
+    use = (V["keep_eeg"] & V["keep_pre"]).to_numpy()
+    F = np.asarray(slide_features(norm, I, dev_rows))[V["row"].to_numpy()]
+    P = V[data_utils.PRED_KEYS].copy()
+    for i in (0, 2, 4, 6):
+        lo, hi = config.SLIDE[i]
+        print(f"window s{i}: {lo:+.2f} to {hi:+.2f} s")
+        P[f"gbm_eeg_s{i}"] = _gbm_oof(V, use, F[:, i], y, f"gbm_eeg_s{i}", seed)
+        P[f"gbm_histeeg_s{i}"] = _gbm_oof(V, use, np.hstack([H, F[:, i]]), y, f"gbm_histeeg_s{i}", seed)
+    J = np.hstack([F[:, 0], F[:, 2], F[:, 4], F[:, 6], F[:, 6] - F[:, 0]])
+    P["gbm_eeg_jointd"] = _gbm_oof(V, use, J, y, "gbm_eeg_jointd", seed)
+    P["gbm_histeeg_jointd"] = _gbm_oof(V, use, np.hstack([H, J]), y, "gbm_histeeg_jointd", seed)
+    return P
+
+
+def miss_table(T, S):
+    """Cohort trials that are either a miss (no press in the 2.4 s window) or have a valid RT; y = 1 for a miss.
+    Presses with an RT outside the valid range are left out. Also returns the fill for missing history."""
+    C = T[T["in_cohort"]].sort_values(["pid", "run", "trial_n"]).reset_index(drop=True)
+    C = C.join(baselines.history_features(C))
+    V = C[(C["n_press"] == 0) | C["rt_valid"]].copy()
+    V["y"] = (V["n_press"] == 0).astype(float)
+    missing = set(V["pid"]) - set(S["pid"])
+    if missing:
+        raise ValueError(f"{len(missing)} cohort children are not in splits.csv; rerun 'python main.py splits'")
+    V = V.merge(S[["pid", "split", "fold"]], on="pid").reset_index(drop=True)
+    return V, float(np.log(C.loc[C["rt_valid"], "rt"]).mean())
+
+
+def run_miss(T, S, norm="run", seed=0):
+    """The same models with the label 'no response within the window' (0/1, squared error) instead of log RT.
+    Columns per window: mhist_<w> (history only ridge, the matched control), meeg_<w>, mhisteeg_<w> (ridge) and
+    gmhist_<w>, gmeeg_<w>, gmhisteeg_<w> (boosting). The pre window is the question; the challenge window, which
+    contains the press, is the control. Score with: evaluate miss --keep pre eeg --vs mhist_pre"""
+    V, fill = miss_table(T, S)
+    V, I = _with_eeg(V)
+    V["ceiling"] = baselines.trait_ceiling(V)                  # the child's miss rate in their other runs
+    dev_rows = V.loc[(V["split"] == "cv") & V["keep_eeg"], "row"].to_numpy()
+    H = baselines._x_history(V, fill)[:, 1:].astype(np.float32)
+    y = V["y"].to_numpy(float)
+    P = V[data_utils.PRED_KEYS + ["ceiling"]].copy()
+    P["global"] = _oof(V, V["keep_eeg"].to_numpy(), lambda tr, te: np.full(int(te.sum()), y[tr].mean()), "global")
+    for window in ("pre", "challenge"):
+        use = (V["keep_eeg"] & V["keep_pre"]).to_numpy() if window == "pre" else V["keep_eeg"].to_numpy()
+        F = np.asarray(band_features(window, norm, I, dev_rows))[V["row"].to_numpy()]
+        for name, X in (("mhist", H), ("meeg", F), ("mhisteeg", np.hstack([H, F]))):
+            P[f"{name}_{window}"] = _ridge_oof(V, use, X, y, f"{name}_{window}")
+            P[f"g{name}_{window}"] = _gbm_oof(V, use, X, y, f"g{name}_{window}", seed)
+    return P
+
+
 # ------------------------------------------------------------------------------- CNN
 # A compact EEGNet-style network (temporal conv, depthwise spatial conv over channels, separable conv) on the
 # normalized window, regressing standardized log RT. torch is imported inside the functions so the cheap
@@ -307,14 +492,14 @@ def window_arrays(window, norm, I, dev_rows):
     return np.memmap(cache, dtype=np.float16, mode="r", shape=(len(I), config.N_CH, hi - lo))
 
 
-def _eegnet(torch, n_times, hist_dim, drop=0.4):
+def _eegnet(torch, n_times, hist_dim, drop=0.4, kernel=25):
     nn = torch.nn
 
     class Net(nn.Module):
         def __init__(self):
             super().__init__()
             self.feat = nn.Sequential(
-                nn.Conv2d(1, 16, (1, 25), padding=(0, 12), bias=False), nn.BatchNorm2d(16),
+                nn.Conv2d(1, 16, (1, kernel), padding=(0, kernel // 2), bias=False), nn.BatchNorm2d(16),
                 nn.Conv2d(16, 32, (config.N_CH, 1), groups=16, bias=False), nn.BatchNorm2d(32), nn.ELU(),
                 nn.AvgPool2d((1, 4)), nn.Dropout(drop),
                 nn.Conv2d(32, 32, (1, 16), padding=(0, 8), groups=32, bias=False), nn.Conv2d(32, 32, 1, bias=False),
@@ -332,7 +517,7 @@ def _eegnet(torch, n_times, hist_dim, drop=0.4):
     return Net()
 
 
-def fit_cnn(Xg, Hg, y, tr, va, seed, epochs, batch=512, lr=2e-3):
+def fit_cnn(Xg, Hg, y, tr, va, seed, epochs, batch=512, hp=None):
     """Train on rows `tr`, early-stop on rows `va` (a different set of children). Xg: GPU float16 tensor
     (rows, channels, samples); Hg: GPU float32 history features or None; y: standardized targets (GPU).
     Returns a predict function over row indices."""
@@ -341,10 +526,11 @@ def fit_cnn(Xg, Hg, y, tr, va, seed, epochs, batch=512, lr=2e-3):
     torch.backends.cudnn.benchmark = True            # fixed input sizes: let cuDNN pick the fastest kernels
     torch.set_float32_matmul_precision("high")
     dev = Xg.device
-    net = _eegnet(torch, Xg.shape[2], 0 if Hg is None else Hg.shape[1]).to(dev)
-    opt = torch.optim.AdamW(net.parameters(), lr=lr, weight_decay=1e-2)
+    hp = {**config.CNN_HP, **(hp or {})}
+    net = _eegnet(torch, Xg.shape[2], 0 if Hg is None else Hg.shape[1], hp["drop"], hp["kernel"]).to(dev)
+    opt = torch.optim.AdamW(net.parameters(), lr=hp["lr"], weight_decay=hp["wd"])
     steps = epochs * (-(-len(tr) // batch))
-    sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=lr, total_steps=steps)
+    sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=hp["lr"], total_steps=steps)
     tr_t, va_t = torch.as_tensor(tr, device=dev), torch.as_tensor(va, device=dev)
 
     def run(idx, train):
@@ -395,7 +581,7 @@ def _quick_report(V, pred, y, folds, split, use):
     print(f"  total skill vs the training mean: {1 - ((d['y'] - d['p']) ** 2).sum() / ((d['y'] - d['y'].mean()) ** 2).sum():+.4f}")
 
 
-def run_cnn(T, S, seed=0, epochs=20, windows_=("pre", "challenge"), norms=None, quick=False):
+def run_cnn(T, S, seed=0, epochs=20, windows_=("pre", "challenge"), norms=None, quick=False, hp=None, tuned=False):
     import torch
     norms = norms or config.NORMS
     if quick:                                  # go/no-go: one fit, challenge window, EEG only, scored on fold 0
@@ -413,11 +599,11 @@ def run_cnn(T, S, seed=0, epochs=20, windows_=("pre", "challenge"), norms=None, 
     folds, split = V["fold"].to_numpy(), V["split"].to_numpy()
     P = V[data_utils.PRED_KEYS].copy()
     for window in windows_:
-        use = (V["keep_eeg"] & V["keep_pre"]).to_numpy() if window == "pre" else V["keep_eeg"].to_numpy()
+        use = (V["keep_eeg"] & V["keep_pre"]).to_numpy() if window in ("pre", "last1") else V["keep_eeg"].to_numpy()
         for norm in norms:
             Xg = torch.from_numpy(np.ascontiguousarray(window_arrays(window, norm, I, dev_rows)[V["row"].to_numpy()])).cuda()
             for variant in (("cnn",) if quick else ("cnn", "histcnn")):
-                name = f"{variant}_{window}_{norm}"
+                name = f"{variant}{'t' if tuned else ''}_{window}_{norm}"
                 pred = np.full(len(V), np.nan)
                 jobs = [(k, (split == "cv") & use & (folds != k), (split == "cv") & use & (folds == k))
                         for k in sorted(set(folds[split == "cv"]))]
@@ -434,7 +620,7 @@ def run_cnn(T, S, seed=0, epochs=20, windows_=("pre", "challenge"), norms=None, 
                     if variant == "histcnn":
                         hm, hs = H_all[tr].mean(0), H_all[tr].std(0); hs[hs < 1e-8] = 1
                         Hg = torch.as_tensor((H_all - hm) / hs, dtype=torch.float32, device="cuda")
-                    f = fit_cnn(Xg, Hg, yg, tr, va, seed, epochs)
+                    f = fit_cnn(Xg, Hg, yg, tr, va, seed, epochs, hp=hp)
                     idx = np.where(tst)[0]
                     pred[idx] = f(idx) * sd + m
                 P[name] = pred
@@ -444,3 +630,47 @@ def run_cnn(T, S, seed=0, epochs=20, windows_=("pre", "challenge"), norms=None, 
             del Xg; torch.cuda.empty_cache()
     hist = data_utils.load_preds("baselines")[keys + ["history"]]
     return P.merge(hist, on=keys, how="left", validate="one_to_one")
+
+
+def tune_cnn(T, S, epochs=12, seed=0):
+    """Small hyperparameter search for the CNN, one setting changed at a time (config.CNN_TUNE), EEG only, last
+    second before the target. Trains on folds 1 to 4 (a different fold of those stops the training) and scores
+    fold 0. Writes cnn_tuned.json for 'cnn --tuned'. Fold 0 has now been used for choosing: score tuned models
+    with 'evaluate ... --drop-fold 0'; the test release (R5) is never used."""
+    import json
+    import torch
+    window, norm = "last1", "run"
+    V, I = _with_eeg(baselines.trial_table(T, S))
+    dev_rows = V.loc[(V["split"] == "cv") & V["keep_eeg"], "row"].to_numpy()
+    y_all = V["y"].to_numpy(float)
+    folds, split = V["fold"].to_numpy(), V["split"].to_numpy()
+    use = (V["keep_eeg"] & V["keep_pre"]).to_numpy()
+    Xg = torch.from_numpy(np.ascontiguousarray(window_arrays(window, norm, I, dev_rows)[V["row"].to_numpy()])).cuda()
+    trn = (split == "cv") & use & (folds != 0)
+    vf = sorted(set(folds[trn]))[0]
+    tr, va = np.where(trn & (folds != vf))[0], np.where(trn & (folds == vf))[0]
+    te = np.where((split == "cv") & use & (folds == 0))[0]
+    m, sd = y_all[tr].mean(), y_all[tr].std()
+    yg = torch.as_tensor((y_all - m) / sd, dtype=torch.float32, device="cuda")
+    rows = []
+    for name, over in config.CNN_TUNE:
+        hp = {**config.CNN_HP, **over}
+        tqdm.write(f"setting: {name}")
+        p = fit_cnn(Xg, None, yg, tr, va, seed, epochs, hp=hp)(te) * sd + m
+        d = pd.DataFrame({"pid": V["pid"].to_numpy()[te], "y": y_all[te], "p": p})
+        g = d.groupby("pid")
+        yc, pc = d["y"] - g["y"].transform("mean"), d["p"] - g["p"].transform("mean")
+        e = d["y"] - d["p"]
+        within = 1 - ((e - e.groupby(d["pid"]).transform("mean")) ** 2).sum() / (yc ** 2).sum()
+        rows.append(dict(setting=name, within=within, corr=np.corrcoef(yc, pc)[0, 1],
+                         total=1 - (e ** 2).sum() / ((d["y"] - d["y"].mean()) ** 2).sum(), **hp))
+    R = pd.DataFrame(rows)
+    print(f"\nfold 0 ({len(te)} trials), last second before the target, EEG only; within = within-child skill vs a constant")
+    print(R.round(4).to_string(index=False))
+    best = R.loc[R["within"].idxmax()]
+    pick = best if best["within"] - R.loc[0, "within"] > config.TUNE_MARGIN else R.loc[0]
+    print(f"\nchosen: {pick['setting']} (a setting must beat the base by more than {config.TUNE_MARGIN} to replace it)")
+    out = config.RESULTS / "cnn_tuned.json"
+    out.write_text(json.dumps({k: float(pick[k]) if k != "kernel" else int(pick[k]) for k in config.CNN_HP}))
+    R.to_csv(config.RESULTS / "cnn_tune.csv", index=False)
+    print(f"wrote {out}")
