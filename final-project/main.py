@@ -3,11 +3,14 @@
     python main.py trials      build trials.csv and run_summary.csv
     python main.py splits      assign cohort children to CV folds and the test release
     python main.py baselines   out-of-fold predictions for the baseline ladder
-    python main.py evaluate    score a predictions file (default: baselines); --by age_band|sex|rel
+    python main.py evaluate    score a predictions file (default: baselines); --by age_band|sex|rel; --keep pre and/or eeg
+    python main.py models      band-power ridge models: eeg and history+eeg, both windows, both normalizations
+    python main.py cnn         EEGNet-style CNNs (eeg and history+eeg, both windows and normalizations), one file per seed
+    python main.py windows     count presses in each window and how many trials a press-free rule drops; --check reads .bdf headers
 """
 import argparse
 
-from src import baselines, data_utils, evaluate
+from src import baselines, config, data_utils, evaluate, models, windows
 
 
 def cmd_trials(args):
@@ -31,9 +34,56 @@ def cmd_baselines(args):
 
 
 def cmd_evaluate(args):
-    R = evaluate.evaluate(data_utils.load_preds(args.name), by=args.by)
+    evaluate.HIST = args.vs
+    R = evaluate.evaluate(data_utils.load_preds(args.name), by=args.by, keep=args.keep)
     evaluate.report(R)
-    evaluate.save(R, args.name, args.by)
+    evaluate.save(R, args.name, args.by, args.keep)
+
+
+def cmd_windows(args):
+    T = data_utils.load_trials()
+    if args.check:
+        windows.report_headers(windows.check_headers(T, args.n), T)
+        return
+    if args.cut:
+        windows.cut_segments(T, workers=args.workers, n_runs=args.runs)
+        return
+    if args.channels:
+        for flag, name in ((args.bad_ratio, "BAD_RATIO"), (args.bad_big, "BAD_BIG"),
+                           (args.max_bad, "MAX_BAD"), (args.p2p_max, "P2P_MAX")):
+            if flag is not None:
+                setattr(config, name, flag)       # a one-off override of the config value
+        X, I, S = windows.load_segments()
+        windows.report_channels(I, S)
+        windows.eeg_report(T, I, S)
+        return
+    F = windows.build_flags(T)
+    windows.save_flags(F)
+    windows.report_flags(T, F)
+
+
+def cmd_models(args):
+    T, S = data_utils.load_trials(), data_utils.load_splits()
+    if args.side:
+        models.side_decoding(T, S)
+        return
+    if args.hist_control:                      # add the history-only ridge control to the existing file
+        P = data_utils.load_preds("ridge")
+        C = models.hist_control(T, S)
+        P = P.drop(columns=[c for c in C.columns if c.startswith("hist_")], errors="ignore")
+        data_utils.save_preds("ridge", P.merge(C, on=["pid", "run", "trial_n"], how="left", validate="one_to_one"))
+        return
+    data_utils.save_preds("ridge", models.run_ridge(T, S))
+
+
+def cmd_cnn(args):
+    T, S = data_utils.load_trials(), data_utils.load_splits()
+    if args.quick:
+        models.run_cnn(T, S, seed=args.first_seed, epochs=args.epochs, quick=True)
+        return
+    for seed in range(args.first_seed, args.first_seed + args.seeds):
+        P = models.run_cnn(T, S, seed=seed, epochs=args.epochs, windows_=args.windows, norms=args.norms)
+        data_utils.save_preds(f"cnn_s{seed}", P)
 
 
 def main():
@@ -46,7 +96,35 @@ def main():
     p = sub.add_parser("evaluate", help="score a predictions file against the baselines")
     p.add_argument("name", nargs="?", default="baselines", help="preds_<name>.csv in the results folder")
     p.add_argument("--by", choices=["age_band", "sex", "rel"], help="score subgroups of the pooled predictions")
+    p.add_argument("--keep", nargs="+", choices=["pre", "eeg"],
+                   help="score only trials that pass these rules: pre = press-free pre-target window, "
+                        "eeg = usable EEG (needs main.py windows, and --cut for eeg)")
+    p.add_argument("--vs", default="history", help="model the vs_hist columns compare against (e.g. hist_pre, the history-only ridge)")
     p.set_defaults(func=cmd_evaluate)
+    p = sub.add_parser("models", help="band-power ridge models on the segments (both windows, both normalizations)")
+    p.add_argument("--hist-control", action="store_true", help="only add the history-only ridge control (hist_pre, hist_challenge) to preds_ridge")
+    p.add_argument("--side", action="store_true", help="control: decode the target side from the band power (pre window must be at chance, challenge above)")
+    p.set_defaults(func=cmd_models)
+    p = sub.add_parser("cnn", help="EEGNet-style CNNs on the windows; one predictions file per seed (cnn_s0, ...)")
+    p.add_argument("--seeds", type=int, default=3)
+    p.add_argument("--first-seed", type=int, default=0, help="first seed number, so seeds can run in separate processes")
+    p.add_argument("--epochs", type=int, default=20)
+    p.add_argument("--quick", action="store_true", help="go/no-go: one fit on the challenge window, EEG only, scored on fold 0; saves nothing")
+    p.add_argument("--windows", nargs="+", default=["pre", "challenge"], choices=["pre", "challenge"])
+    p.add_argument("--norms", nargs="+", default=None, choices=["train", "run"])
+    p.set_defaults(func=cmd_cnn)
+    p = sub.add_parser("windows", help="press counts per window and the trials a press-free rule drops")
+    p.add_argument("--check", action="store_true", help="read one .bdf header per cohort run instead (sampling rate, channels, length)")
+    p.add_argument("--n", type=int, help="with --check: read a random sample of this many runs")
+    p.add_argument("--cut", action="store_true", help="cut every cohort trial's EEG segment (-2.0 to +2.5 s) into one file")
+    p.add_argument("--channels", action="store_true", help="bad-channel report and the EEG discard audit from the saved segment statistics (after --cut)")
+    p.add_argument("--bad-ratio", type=float, help="with --channels: bad if robust scale exceeds this multiple of the run's median channel")
+    p.add_argument("--bad-big", type=float, help="with --channels: bad if more than this share of samples exceed 1000 uV")
+    p.add_argument("--max-bad", type=int, help="with --channels: discard runs with more than this many bad channels")
+    p.add_argument("--p2p-max", type=float, help="with --channels: discard trials with a good channel above this peak-to-peak (uV)")
+    p.add_argument("--workers", type=int, help="with --cut: worker processes (default: every CPU thread)")
+    p.add_argument("--runs", type=int, help="with --cut: a test on the first N runs only (writes *_test files)")
+    p.set_defaults(func=cmd_windows)
     args = parser.parse_args()
     args.func(args)
 

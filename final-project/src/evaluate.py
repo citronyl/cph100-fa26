@@ -6,6 +6,7 @@ from . import config, data_utils
 N_BOOT = 1000
 AGE_BANDS = [5, 7, 9, 11, 13, 15, 23]
 REF = "global"       # child-constant baseline that every skill is measured against
+HIST = "history"    # model the vs_hist columns compare against (set by --vs)
 BENCH = "ceiling"    # oracle benchmark: the child's mean log RT from their other runs
 ID = ["pid", "run", "trial_n"]
 
@@ -70,14 +71,40 @@ def score(P, models, n_boot=N_BOOT, seed=None):
             lo, hi = np.percentile(d, [2.5, 97.5])
             row.update(vs_ceiling=point["total"][j] - point["total"][bench],
                        vs_ceiling_lo=lo, vs_ceiling_hi=hi)
+        if HIST in models:                         # EEG on top of behavior history: difference from HIST
+            h = models.index(HIST)
+            for k in ("total", "within"):
+                dk = boot[k][:, j] - boot[k][:, h]
+                lo, hi = np.percentile(dk, [2.5, 97.5])
+                row.update({f"vs_hist_{k}": point[k][j] - point[k][h], f"vs_hist_{k}_lo": lo, f"vs_hist_{k}_hi": hi})
         rows.append(row)
     return pd.DataFrame(rows)
 
 
-def evaluate(P, by=None, n_boot=N_BOOT, min_children=20):
+def keep_subset(P, rules):
+    """Keep only trials that pass every rule in `rules` ('pre': press-free pre-target window, from
+    `main.py windows`; 'eeg': usable EEG, from `main.py windows --cut`), so every model is scored on the
+    same trials."""
+    from . import windows                              # local import: windows imports this module
+    sources = {"pre": (windows.load_flags, "keep_pre"), "eeg": (windows.load_eeg_flags, "keep_eeg")}
+    n0 = len(P)
+    for rule in rules:
+        load, col = sources[rule]
+        P = P.merge(load()[ID + [col]], on=ID, how="left", validate="one_to_one")
+        if P[col].isna().any():
+            raise ValueError(f"{int(P[col].isna().sum())} trials have no '{rule}' flag; rerun main.py windows")
+        P = P[P[col].astype(bool)].drop(columns=col)
+    print(f"keep={'+'.join(rules)}: scoring {len(P)} of {n0} trials ({100 * (1 - len(P) / n0):.1f}% dropped)")
+    return P
+
+
+def evaluate(P, by=None, n_boot=N_BOOT, min_children=20, keep=None):
     """Score every model column. Without `by`: CV (out-of-fold), test (held-out release)
-    and both pooled. With `by` (age_band, sex or rel): the pooled predictions per subgroup."""
+    and both pooled. With `by` (age_band, sex or rel): the pooled predictions per subgroup.
+    With `keep` (a list of 'pre' and/or 'eeg'): only trials that pass those rules (see windows.py)."""
     P = with_reference(P)
+    if keep:
+        P = keep_subset(P, keep)
     models = model_columns(P)
     ok = P[models].notna().all(axis=1)
     print(f"{int((~ok).sum())} trials dropped: some model has no prediction for them")
@@ -105,7 +132,9 @@ def report(R):
     """Skills are fractions of the reference model's error removed; 0 = no better than it."""
     T = R[["group", "model", "children", "trials"]].copy()
     T["nrmse"] = R["nrmse"].round(3)
-    for k in ("total", "between", "within") + (("vs_ceiling",) if "vs_ceiling" in R else ()):
+    for k in ("total", "between", "within", "vs_ceiling", "vs_hist_total", "vs_hist_within"):
+        if k not in R:
+            continue
         T[k] = _fmt(R, k)
     print(T.to_string(index=False))
     print(f"\nskill = 1 - error / error of '{REF}'; between = each child's mean error, "
@@ -114,8 +143,8 @@ def report(R):
           "noise; read it as a between-child benchmark.")
 
 
-def save(R, name, by=None):
-    path = config.RESULTS / f"eval_{name}{'_' + by if by else ''}.csv"
+def save(R, name, by=None, keep=None):
+    path = config.RESULTS / f"eval_{name}{'_' + by if by else ''}{'_keep-' + '-'.join(keep) if keep else ''}.csv"
     path.parent.mkdir(parents=True, exist_ok=True)
     R.to_csv(path, index=False)
     print(f"wrote {path}")
