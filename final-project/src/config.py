@@ -8,3 +8,4 @@ TASK = "contrastChangeDetection"
 RUNS = (1, 2, 3)
 
 RT_MIN, RT_MAX = 0.2, 6.0   # seconds; response-time trim bounds
+MIN_RUNS = 2

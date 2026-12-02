@@ -1,7 +1,7 @@
 import numpy as np
 import pandas as pd
 
-from .config import RAW, RT_MIN, RT_MAX
+from .config import RAW, RT_MIN, RT_MAX, MIN_RUNS
 from .files import disk_check, run_paths
 
 MARKER = "value"                      # column holding the marker names
@@ -77,6 +77,8 @@ def build_trials(P, raw=RAW):
     T["rt_valid"] = T["rt"].between(RT_MIN, RT_MAX)   # NaN (missed) counts as invalid
     demo = P[["participant_id", "age", "sex"]].rename(columns={"participant_id": "pid"})
     T = T.merge(demo, on="pid", how="left")
+    runs = T.groupby("pid")["run"].nunique()
+    T["in_cohort"] = T["pid"].map(runs).ge(MIN_RUNS)
     first = ["rel", "pid", "run", "age", "sex"]
     T = T[first + [c for c in T.columns if c not in first]]
     return T, pd.DataFrame(all_summ)
