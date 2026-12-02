@@ -41,8 +41,13 @@ def cmd_evaluate(args):
     P = data_utils.load_preds(names[0])
     for n in names[1:]:                        # several files are combined: extra model columns joined on the trial keys
         Q = data_utils.load_preds(n)
-        new = [c for c in Q.columns if c not in P.columns]
-        P = P.merge(Q[["pid", "run", "trial_n"] + new], on=["pid", "run", "trial_n"], how="inner", validate="one_to_one")
+        keep = [c for c in Q.columns if c not in data_utils.PRED_KEYS]
+        # a model column that already exists (the same model from another seed's file) is kept under the file's name
+        Q = Q.drop(columns=[c for c in keep if c == "history" and c in P.columns])    # the same baseline copy in every file
+        keep = [c for c in keep if c in Q.columns]
+        Q = Q.rename(columns={c: f"{c}_{n}" for c in keep if c in P.columns})
+        P = P.merge(Q[["pid", "run", "trial_n"] + [c for c in Q.columns if c not in data_utils.PRED_KEYS]],
+                    on=["pid", "run", "trial_n"], how="inner", validate="one_to_one")
     R = evaluate.evaluate(P, by=args.by, keep=args.keep, drop_fold=args.drop_fold, only=args.only)
     evaluate.report(R)
     evaluate.save(R, "+".join(names), args.by, args.keep, args.drop_fold)
