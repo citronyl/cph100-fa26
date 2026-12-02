@@ -3,10 +3,11 @@
     python main.py trials      build trials.csv and run_summary.csv
     python main.py splits      assign cohort children to CV folds and the test release
     python main.py baselines   out-of-fold predictions for the baseline ladder
+    python main.py evaluate    score a predictions file (default: baselines); --by age_band|sex|rel
 """
 import argparse
 
-from src import baselines, data_utils
+from src import baselines, data_utils, evaluate
 
 
 def cmd_trials(args):
@@ -29,6 +30,12 @@ def cmd_baselines(args):
     baselines.report(P)
 
 
+def cmd_evaluate(args):
+    R = evaluate.evaluate(data_utils.load_preds(args.name), by=args.by)
+    evaluate.report(R)
+    evaluate.save(R, args.name, args.by)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -36,6 +43,10 @@ def main():
     sub.add_parser("trials", help="build the trials table and run summary").set_defaults(func=cmd_trials)
     sub.add_parser("splits", help="assign cohort children to CV folds and the test release").set_defaults(func=cmd_splits)
     sub.add_parser("baselines", help="out-of-fold predictions for the baseline ladder").set_defaults(func=cmd_baselines)
+    p = sub.add_parser("evaluate", help="score a predictions file against the baselines")
+    p.add_argument("name", nargs="?", default="baselines", help="preds_<name>.csv in the results folder")
+    p.add_argument("--by", choices=["age_band", "sex", "rel"], help="score subgroups of the pooled predictions")
+    p.set_defaults(func=cmd_evaluate)
     args = parser.parse_args()
     args.func(args)
 

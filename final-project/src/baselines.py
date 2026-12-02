@@ -3,17 +3,39 @@ import pandas as pd
 
 from . import data_utils
 
-MODELS = ["global", "age_sex", "age_sex_rel", "ceiling"]
+MODELS = ["global", "age_sex", "age_sex_rel", "history", "ceiling"]
+
+
+def history_features(C):
+    """What the child had done earlier in the same run, for every trial of C (cohort trials
+    sorted by pid, run, trial_n). Only strictly earlier trials are used, never the trial itself.
+      prev_y     log RT of the previous trial (NaN if it was missed or outside the valid range)
+      prev_miss  1 if the previous trial had no press
+      run_mean   mean log RT of the earlier valid trials in the run (NaN if none)
+      miss_rate  share of earlier trials in the run with no press"""
+    keys = [C["pid"], C["run"]]
+    y = np.log(C["rt"].where(C["rt_valid"]))
+    ok = y.notna().astype(float)
+    miss = (C["n_press"] == 0).astype(float)
+    H = pd.DataFrame(index=C.index)
+    H["prev_y"] = y.groupby(keys).shift(1)
+    H["prev_miss"] = miss.groupby(keys).shift(1).fillna(0.0)
+    n_ok = ok.groupby(keys).cumsum() - ok                       # earlier valid trials
+    H["run_mean"] = (y.fillna(0.0).groupby(keys).cumsum() - y.fillna(0.0)) / n_ok.where(n_ok > 0)
+    n_before = C.groupby(["pid", "run"]).cumcount()             # earlier trials of any kind
+    H["miss_rate"] = ((miss.groupby(keys).cumsum() - miss) / n_before.where(n_before > 0)).fillna(0.0)
+    return H
 
 
 def trial_table(T, S):
-    """Valid cohort trials with log RT, plus each child's split and fold."""
-    V = T[T["in_cohort"] & T["rt_valid"]].copy()
+    """Valid cohort trials with log RT, behavior history, and each child's split and fold."""
+    C = T[T["in_cohort"]].sort_values(["pid", "run", "trial_n"]).reset_index(drop=True)
+    C = C.join(history_features(C))                             # history needs every trial, so before filtering
+    V = C[C["rt_valid"]].copy()
     V["y"] = np.log(V["rt"])
     missing = set(V["pid"]) - set(S["pid"])
     if missing:
         raise ValueError(f"{len(missing)} cohort children are not in splits.csv; rerun 'python main.py splits'")
-
     return V.merge(S[["pid", "split", "fold"]], on="pid").reset_index(drop=True)
 
 
@@ -39,8 +61,19 @@ def _x(V, releases=None, share=None):
     return np.column_stack(cols + [D])             # the release columns act as the intercept
 
 
+def _x_history(V, fill):
+    """age_sex design plus run, position in the run and the behavior-history columns.
+    Missing history gets the training mean plus a flag (mean imputation with indicators)."""
+    prev, mean = V["prev_y"].to_numpy(float), V["run_mean"].to_numpy(float)
+    cols = [(V["run"] == r).to_numpy(float) for r in (2, 3)]
+    cols += [V["trial_n"].to_numpy(float), V["prev_miss"].to_numpy(float), V["miss_rate"].to_numpy(float),
+             np.where(np.isnan(prev), fill, prev), np.isnan(prev).astype(float),
+             np.where(np.isnan(mean), fill, mean), np.isnan(mean).astype(float)]
+    return np.column_stack([_x(V)] + cols)
+
+
 def fit_predict(train, test):
-    """Fit the three trained baselines on train children, predict the test trials."""
+    """Fit the four trained baselines on train children, predict the test trials."""
     y = train["y"].to_numpy(float)
     out = pd.DataFrame(index=test.index)
     out["global"] = y.mean()
@@ -50,6 +83,9 @@ def fit_predict(train, test):
     share = np.array([(train["rel"] == r).mean() for r in rels])
     b = np.linalg.lstsq(_x(train, rels, share), y, rcond=None)[0]
     out["age_sex_rel"] = _x(test, rels, share) @ b
+    fill = y.mean()
+    b = np.linalg.lstsq(_x_history(train, fill), y, rcond=None)[0]
+    out["history"] = _x_history(test, fill) @ b
     return out
 
 
