@@ -8,3 +8,5 @@ env/
 logs/
 data/
 visualizations/
+nb_out/
+output/
