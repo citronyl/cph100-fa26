@@ -20,7 +20,7 @@ python check_installation.py
 All versions, including PyTorch, are pinned in `requirements.txt`.
 ## Getting the data
 ```bash
-bash scripts/sync_contrast.sh
+bash file_sync.sh
 ```
 Raw data goes in `/mnt/data/raw/R{1..11}_L100_bdf`. Processed windows, checkpoints and results go in `/mnt/data/processed`, `/mnt/data/checkpoints` and `/mnt/data/results`.
 ## Layout
