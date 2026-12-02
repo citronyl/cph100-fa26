@@ -201,6 +201,62 @@ def side_decoding(T, S, n_boot=200):
                       f"({int(msk.sum())} trials; 0.5 is chance)")
 
 
+# --------------------------------------------------------------------- gradient boosting
+
+def gbm_fit_predict(X, y, tr, va, te, max_iter=300, seed=0):
+    """Histogram gradient boosting fit on rows `tr`; the number of trees is the one with the lowest error on
+    rows `va` (different children), and predictions for rows `te` use that many trees. No other tuning."""
+    from sklearn.ensemble import HistGradientBoostingRegressor
+    m = HistGradientBoostingRegressor(max_iter=max_iter, learning_rate=0.05, max_leaf_nodes=31, min_samples_leaf=200,
+                                      l2_regularization=1.0, early_stopping=False, random_state=seed)
+    m.fit(X[tr], y[tr])
+    errs = [((y[va] - p) ** 2).mean() for p in m.staged_predict(X[va])]
+    best = int(np.argmin(errs))
+    for i, p in enumerate(m.staged_predict(X[te])):
+        if i == best:
+            return p, best + 1, errs[best]
+
+
+def run_gbm(T, S, norm="run", seed=0, max_iter=300):
+    """Gradient boosting on the band-power features (and the history features), out of fold like the ridge:
+        gbm_hist_<window>     history features only (the matched control)
+        gbm_eeg_<window>      EEG features only
+        gbm_histeeg_<window>  history plus EEG features
+    The pre window is fit and scored on press-free trials only, the challenge window on every usable trial.
+    Run with OMP_NUM_THREADS=6 to leave CPU for a CNN training at the same time."""
+    V = baselines.trial_table(T, S)
+    seg_path, idx_path, _ = windows._paths()
+    I = pd.read_csv(idx_path)
+    keys = ["pid", "run", "trial_n"]
+    V = V.merge(I[keys + ["row"]], on=keys, how="left", validate="one_to_one")
+    V = V.merge(windows.load_flags()[windows.KEYS + ["keep_pre"]], on=windows.KEYS, how="left")
+    V = V.merge(windows.load_eeg_flags()[windows.KEYS + ["keep_eeg"]], on=windows.KEYS, how="left")
+    dev_rows = V.loc[(V["split"] == "cv") & V["keep_eeg"], "row"].to_numpy()
+    H_all = baselines._x_history(V, V.loc[V["split"] == "cv", "y"].mean())[:, 1:].astype(np.float32)
+    y = V["y"].to_numpy(float)
+    folds, split = V["fold"].to_numpy(), V["split"].to_numpy()
+    P = V[data_utils.PRED_KEYS].copy()
+    for window in ("pre", "challenge"):
+        use = (V["keep_eeg"] & V["keep_pre"]).to_numpy() if window == "pre" else V["keep_eeg"].to_numpy()
+        F = np.asarray(band_features(window, norm, I, dev_rows))[V["row"].to_numpy()]
+        for name, X in ((f"gbm_hist_{window}", H_all), (f"gbm_eeg_{window}", F),
+                        (f"gbm_histeeg_{window}", np.hstack([H_all, F]))):
+            pred = np.full(len(V), np.nan)
+            jobs = [(k, (split == "cv") & use & (folds != k), (split == "cv") & use & (folds == k))
+                    for k in sorted(set(folds[split == "cv"]))]
+            jobs.append((-1, (split == "cv") & use, (split == "test") & use))
+            for k, trn, tst in tqdm(jobs, desc=name):
+                fs = sorted(set(folds[trn]))
+                val_fold = fs[fs.index(k + 1)] if (k + 1) in fs else fs[0]
+                tr, va = np.where(trn & (folds != val_fold))[0], np.where(trn & (folds == val_fold))[0]
+                te = np.where(tst)[0]
+                pred[te], n_trees, err = gbm_fit_predict(X, y, tr, va, te, max_iter, seed)
+                tqdm.write(f"  fold {k}: {n_trees} trees of {max_iter}, validation MSE {err:.4f}")
+            P[name] = pred
+    hist = data_utils.load_preds("baselines")[keys + ["history"]]
+    return P.merge(hist, on=keys, how="left", validate="one_to_one")
+
+
 # ------------------------------------------------------------------------------- CNN
 # A compact EEGNet-style network (temporal conv, depthwise spatial conv over channels, separable conv) on the
 # normalized window, regressing standardized log RT. torch is imported inside the functions so the cheap

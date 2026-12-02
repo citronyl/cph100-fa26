@@ -35,9 +35,15 @@ def cmd_baselines(args):
 
 def cmd_evaluate(args):
     evaluate.HIST = args.vs
-    R = evaluate.evaluate(data_utils.load_preds(args.name), by=args.by, keep=args.keep)
+    names = args.name or ["baselines"]
+    P = data_utils.load_preds(names[0])
+    for n in names[1:]:                        # several files are combined: extra model columns joined on the trial keys
+        Q = data_utils.load_preds(n)
+        new = [c for c in Q.columns if c not in P.columns]
+        P = P.merge(Q[["pid", "run", "trial_n"] + new], on=["pid", "run", "trial_n"], how="inner", validate="one_to_one")
+    R = evaluate.evaluate(P, by=args.by, keep=args.keep)
     evaluate.report(R)
-    evaluate.save(R, args.name, args.by, args.keep)
+    evaluate.save(R, "+".join(names), args.by, args.keep)
 
 
 def cmd_windows(args):
@@ -64,6 +70,9 @@ def cmd_windows(args):
 
 def cmd_models(args):
     T, S = data_utils.load_trials(), data_utils.load_splits()
+    if args.gbm:
+        data_utils.save_preds("gbm", models.run_gbm(T, S))
+        return
     if args.side:
         models.side_decoding(T, S)
         return
@@ -94,7 +103,7 @@ def main():
     sub.add_parser("splits", help="assign cohort children to CV folds and the test release").set_defaults(func=cmd_splits)
     sub.add_parser("baselines", help="out-of-fold predictions for the baseline ladder").set_defaults(func=cmd_baselines)
     p = sub.add_parser("evaluate", help="score a predictions file against the baselines")
-    p.add_argument("name", nargs="?", default="baselines", help="preds_<name>.csv in the results folder")
+    p.add_argument("name", nargs="*", default=["baselines"], help="preds_<name>.csv in the results folder; several names are combined")
     p.add_argument("--by", choices=["age_band", "sex", "rel"], help="score subgroups of the pooled predictions")
     p.add_argument("--keep", nargs="+", choices=["pre", "eeg"],
                    help="score only trials that pass these rules: pre = press-free pre-target window, "
@@ -103,6 +112,7 @@ def main():
     p.set_defaults(func=cmd_evaluate)
     p = sub.add_parser("models", help="band-power ridge models on the segments (both windows, both normalizations)")
     p.add_argument("--hist-control", action="store_true", help="only add the history-only ridge control (hist_pre, hist_challenge) to preds_ridge")
+    p.add_argument("--gbm", action="store_true", help="gradient boosting on the band-power features (OMP_NUM_THREADS=6 leaves CPU for a CNN); writes preds_gbm")
     p.add_argument("--side", action="store_true", help="control: decode the target side from the band power (pre window must be at chance, challenge above)")
     p.set_defaults(func=cmd_models)
     p = sub.add_parser("cnn", help="EEGNet-style CNNs on the windows; one predictions file per seed (cnn_s0, ...)")
