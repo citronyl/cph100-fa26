@@ -10,6 +10,10 @@ def trial_table(T, S):
     """Valid cohort trials with log RT, plus each child's split and fold."""
     V = T[T["in_cohort"] & T["rt_valid"]].copy()
     V["y"] = np.log(V["rt"])
+    missing = set(V["pid"]) - set(S["pid"])
+    if missing:
+        raise ValueError(f"{len(missing)} cohort children are not in splits.csv; rerun 'python main.py splits'")
+
     return V.merge(S[["pid", "split", "fold"]], on="pid").reset_index(drop=True)
 
 
