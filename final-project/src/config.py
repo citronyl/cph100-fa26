@@ -55,3 +55,16 @@ CNN_TUNE = [("base", {}), ("lr 1e-3", dict(lr=1e-3)), ("lr 4e-3", dict(lr=4e-3))
             ("dropout 0.2", dict(drop=0.2)), ("dropout 0.6", dict(drop=0.6)),
             ("weight decay 0.1", dict(wd=0.1)), ("kernel 12", dict(kernel=12)), ("kernel 50", dict(kernel=50))]
 TUNE_MARGIN = 0.005
+
+# Extra experiments (main.py extra / zoo)
+CLUSTER_MIN = 2          # a no-response streak of this many in a row is a cluster
+CONTEXT_K = (3, 7)       # add the mean pre-window band power of the k most recent earlier press-free trials
+ZOO = [                  # architectures to screen, beyond the 'base' EEGNet-style network already in models.py
+    "ShallowFBCSPNet",
+    "EEGNeX",
+    "EEGConformer",
+    "EEGInceptionERP",
+    "ATCNet",
+    "Deep4Net",
+]
+ZOO_LR = {"base": 2e-3, "EEGConformer": 1e-3, "ATCNet": 1e-3, "default": 1e-3}

@@ -13,6 +13,7 @@ import argparse
 import json
 
 from src import baselines, config, data_utils, evaluate, models, windows
+from src import extra, zoo
 
 
 def cmd_trials(args):
@@ -101,6 +102,45 @@ def cmd_models(args):
     data_utils.save_preds("ridge", models.run_ridge(T, S))
 
 
+def cmd_extra(args):
+    T, S = data_utils.load_trials(), data_utils.load_splits()
+    if args.smoke:
+        T, S = extra.smoke_subset(T, S)
+    prefix = "smoke_" if args.smoke else ""
+    if args.label:
+        P = extra.run_label(T, S, args.label)
+        data_utils.save_preds(f"{prefix}lab_{args.label}", P)
+    elif args.context:
+        P = extra.run_context(T, S)
+        data_utils.save_preds(f"{prefix}context", P)
+    elif args.runlevel:
+        extra.run_runlevel(T, S)
+    elif args.runlevel_qc:
+        Rn, N = extra.run_runlevel_qc(T, S, n_perm=10 if args.smoke else 200)
+        Rn.to_csv(config.RESULTS / f"{prefix}runlevel_qc.csv", index=False)
+        N.to_csv(config.RESULTS / f"{prefix}runlevel_qc_shuffle.csv", index=False)
+    elif args.child_clusters:
+        P = data_utils.load_participants()
+        extra.child_cluster_test(T, S, P)
+
+
+def cmd_zoo(args):
+    T, S = data_utils.load_trials(), data_utils.load_splits()
+    if args.zoo_probe:
+        zoo.probe()
+    elif args.zoo_report:
+        zoo.report(smoke=args.smoke)
+    elif args.zoo_promote:
+        zoo.promote()
+    elif args.zoo_screen:
+        Tsm, Ssm = (extra.smoke_subset(T, S) if args.smoke else (T, S))
+        zoo.screen(Tsm, Ssm, archs=args.archs, epochs=args.epochs, seed=args.seed, smoke=args.smoke)
+    elif args.zoo_full:
+        arch, label, window = args.zoo_full
+        P = zoo.run_full(T, S, arch, label, window, seed=args.seed, epochs=args.epochs)
+        data_utils.save_preds(f"zoo_{arch}_{label}_{window}", P)
+
+
 def cmd_cnn(args):
     T, S = data_utils.load_trials(), data_utils.load_splits()
     if args.quick:
@@ -163,6 +203,25 @@ def main():
     p.add_argument("--workers", type=int, help="with --cut: worker processes (default: every CPU thread)")
     p.add_argument("--runs", type=int, help="with --cut: a test on the first N runs only (writes *_test files)")
     p.set_defaults(func=cmd_windows)
+    p = sub.add_parser("extra", help="streak labels, context features and run / child level tests")
+    p.add_argument("--label", choices=["cluster", "onset"], help="binary label model for that streak type")
+    p.add_argument("--context", action="store_true", help="add EEG from the earlier trials of the same run")
+    p.add_argument("--runlevel", action="store_true", help="per-run EEG against run-level behavior, within child")
+    p.add_argument("--runlevel-qc", action="store_true", help="run-level EEG against run behavior with recording quality controlled, plus a shuffle control")
+    p.add_argument("--child-clusters", action="store_true", help="behavior cluster metrics vs the attention score")
+    p.add_argument("--smoke", action="store_true", help="only a few children, writes smoke_* files")
+    p.set_defaults(func=cmd_extra)
+    p = sub.add_parser("zoo", help="architecture screen")
+    p.add_argument("--probe", dest="zoo_probe", action="store_true", help="does every architecture build and run")
+    p.add_argument("--screen", dest="zoo_screen", action="store_true", help="one fit per architecture and cell on fold 0")
+    p.add_argument("--report", dest="zoo_report", action="store_true", help="pivot of the screen results")
+    p.add_argument("--promote", dest="zoo_promote", action="store_true", help="write the architectures that beat the base to zoo_promote.txt")
+    p.add_argument("--full", dest="zoo_full", nargs=3, metavar=("ARCH", "LABEL", "WINDOW"), help="full 5-fold+test run")
+    p.add_argument("--archs", nargs="+", help="with --screen: which architectures (default: every)")
+    p.add_argument("--epochs", type=int, default=12, help="CNN / zoo epochs per fit (default 12)")
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--smoke", action="store_true", help="with --screen: a few children")
+    p.set_defaults(func=cmd_zoo)
     args = parser.parse_args()
     args.func(args)
 
