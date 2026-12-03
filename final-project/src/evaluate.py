@@ -116,6 +116,7 @@ def evaluate(P, by=None, n_boot=N_BOOT, min_children=20, keep=None, drop_fold=No
     print(f"{int((~ok).sum())} trials dropped: some model has no prediction for them")
     P = P[ok].copy()
     P["age_band"] = pd.cut(P["age"], AGE_BANDS, right=False).astype(str)
+    P["age_group"] = np.where(P["age"] < 11, "5-10", "11+")
 
     if by is None:
         groups = [("cv", P[P["split"] == "cv"]), ("test", P[P["split"] == "test"]), ("all", P)]

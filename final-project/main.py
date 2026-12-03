@@ -13,7 +13,7 @@ import argparse
 import json
 
 from src import baselines, config, data_utils, evaluate, models, windows
-from src import extra, zoo
+from src import extra, zoo, shift
 
 
 def cmd_trials(args):
@@ -122,6 +122,9 @@ def cmd_extra(args):
     elif args.child_clusters:
         P = data_utils.load_participants()
         extra.child_cluster_test(T, S, P)
+    elif args.shift:
+        data_utils.save_preds(f"{prefix}shift", shift.run_shift(T, S))
+
 
 
 def cmd_zoo(args):
@@ -165,7 +168,7 @@ def main():
     sub.add_parser("baselines", help="out-of-fold predictions for the baseline ladder").set_defaults(func=cmd_baselines)
     p = sub.add_parser("evaluate", help="score a predictions file against the baselines")
     p.add_argument("name", nargs="*", default=["baselines"], help="preds_<name>.csv in the results folder; several names are combined")
-    p.add_argument("--by", choices=["age_band", "sex", "rel"], help="score subgroups of the pooled predictions")
+    p.add_argument("--by", choices=["age_band", "sex", "rel", "age_group"], help="score subgroups of the pooled predictions")
     p.add_argument("--keep", nargs="+", choices=["pre", "eeg"],
                    help="score only trials that pass these rules: pre = press-free pre-target window, "
                         "eeg = usable EEG (needs main.py windows, and --cut for eeg)")
@@ -210,6 +213,7 @@ def main():
     p.add_argument("--runlevel-qc", action="store_true", help="run-level EEG against run behavior with recording quality controlled, plus a shuffle control")
     p.add_argument("--child-clusters", action="store_true", help="behavior cluster metrics vs the attention score")
     p.add_argument("--smoke", action="store_true", help="only a few children, writes smoke_* files")
+    p.add_argument("--shift", action="store_true", help="age-shift test")
     p.set_defaults(func=cmd_extra)
     p = sub.add_parser("zoo", help="architecture screen")
     p.add_argument("--probe", dest="zoo_probe", action="store_true", help="does every architecture build and run")
